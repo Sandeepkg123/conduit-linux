@@ -1,0 +1,256 @@
+package com.conduit.companion
+
+import android.app.ActivityOptions
+import android.app.Notification
+import android.app.PendingIntent
+import android.app.RemoteInput
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.os.Build
+import android.os.Bundle
+import android.os.SystemClock
+import android.service.notification.NotificationListenerService
+import android.service.notification.NotificationListenerService.Ranking
+import android.service.notification.StatusBarNotification
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.os.BundleCompat
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/**
+ * Relays phone notifications to the Mac as live `PUSH` frames (no polling) and serves the
+ * notification RPCs. Content is held only in memory and never logged.
+ */
+class NotificationRelayService : NotificationListenerService() {
+    /** Keys currently relayed, so a re-post is reported as `notif.updated` rather than `notif.added`. */
+    private val activeKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val labels = ConcurrentHashMap<String, String>()
+
+    override fun onListenerConnected() {
+        activeKeys.clear()
+        runCatching { activeNotifications }.getOrNull()?.forEach { if (it != null && relayable(it)) activeKeys += it.key }
+        instance = this
+        bound = true
+        dispatch(NotificationEvent.ListenerState(true))
+    }
+
+    override fun onListenerDisconnected() {
+        bound = false
+        if (instance === this) instance = null
+        activeKeys.clear()
+        dispatch(NotificationEvent.ListenerState(false))
+    }
+
+    override fun onDestroy() {
+        bound = false
+        if (instance === this) instance = null
+        super.onDestroy()
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        sbn ?: return
+        if (!relayable(sbn)) {
+            // e.g. a row that turned into a group summary
+            if (activeKeys.remove(sbn.key)) dispatch(NotificationEvent.Removed(ref(sbn)))
+            return
+        }
+        val record = NotificationFilter.guarded { toRecord(sbn) } ?: return
+        val isNew = activeKeys.add(sbn.key)
+        dispatch(if (isNew) NotificationEvent.Added(record) else NotificationEvent.Updated(record))
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        sbn ?: return
+        if (activeKeys.remove(sbn.key)) dispatch(NotificationEvent.Removed(ref(sbn)))
+    }
+
+    private fun relayable(sbn: StatusBarNotification) = NotificationFilter.shouldRelay(
+        sbn.key, sbn.packageName, sbn.id, sbn.notification.flags, packageName, CompanionService.NOTIFICATION_ID,
+    )
+
+    private fun ref(sbn: StatusBarNotification) = NotificationRef(sbn.key, sbn.packageName, sbn.id, sbn.tag)
+
+    private fun toRecord(sbn: StatusBarNotification): NotificationRecord {
+        val n = sbn.notification
+        val extras = n.extras
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE_BIG) ?: extras.getCharSequence(Notification.EXTRA_TITLE)
+        val text = extras.getCharSequence(Notification.EXTRA_BIG_TEXT) ?: extras.getCharSequence(Notification.EXTRA_TEXT)
+        val actions = n.actions.orEmpty().take(NotificationCodec.MAX_ACTIONS).mapIndexed { i, a ->
+            NotificationAction(i, a.title?.toString().orEmpty(), a.remoteInputs?.any { it.allowFreeFormInput } == true)
+        }
+        return NotificationCodec.record(
+            key = sbn.key,
+            packageName = sbn.packageName,
+            appLabel = label(sbn),
+            id = sbn.id,
+            tag = sbn.tag,
+            postTimeMs = sbn.postTime,
+            isOngoing = NotificationFilter.isOngoing(n.flags),
+            isSensitive = NotificationFilter.isSensitive(n.visibility, n.publicVersion != null),
+            title = title?.toString().orEmpty(),
+            text = text?.toString().orEmpty(),
+            actions = actions,
+            isMedia = NotificationFilter.isMediaStyle(
+                extras.getString(Notification.EXTRA_TEMPLATE),
+                extras.containsKey(Notification.EXTRA_MEDIA_SESSION),
+            ),
+            isSilent = isSilent(sbn),
+            isAlerting = NotificationFilter.isAlerting(n.flags),
+        )
+    }
+
+    /**
+     * The system refreshes the ranking map before every `onNotificationPosted` and before
+     * `getActiveNotifications` returns, so `currentRanking` matches the row being encoded.
+     */
+    private fun isSilent(sbn: StatusBarNotification): Boolean {
+        val ranking = Ranking()
+        val known = runCatching { currentRanking?.getRanking(sbn.key, ranking) == true }.getOrDefault(false)
+        val n = sbn.notification
+        return NotificationFilter.isSilent(
+            importance = if (known) ranking.importance else NotificationFilter.IMPORTANCE_UNSPECIFIED,
+            category = n.category,
+            template = n.extras.getString(Notification.EXTRA_TEMPLATE),
+            isConversation = known && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && ranking.isConversation,
+        )
+    }
+
+    private fun label(sbn: StatusBarNotification): String = labels.getOrPut(sbn.packageName) {
+        val pm = packageManager
+        // The builder embeds the poster's ApplicationInfo, which works without package visibility.
+        val info = BundleCompat.getParcelable(sbn.notification.extras, EXTRA_APP_INFO, ApplicationInfo::class.java)
+            ?: runCatching { pm.getApplicationInfo(sbn.packageName, 0) }.getOrNull()
+        info?.let { runCatching { pm.getApplicationLabel(it).toString() }.getOrNull() } ?: sbn.packageName
+    }
+
+    private fun find(key: String): StatusBarNotification? =
+        runCatching { getActiveNotifications(arrayOf(key)) }.getOrNull()?.firstOrNull { it != null && it.key == key }
+
+    internal fun snapshot(): NotificationSnapshot {
+        val all = try {
+            activeNotifications.orEmpty()
+        } catch (_: SecurityException) {
+            return NotificationSnapshot(false, emptyList())
+        }
+        val records = all.filter { it != null && relayable(it) }
+            .sortedByDescending { it.postTime }
+            .take(NotificationCodec.MAX_LIST_LEN)
+            .mapNotNull { NotificationFilter.guarded { toRecord(it) } }
+        return NotificationSnapshot(bound, records)
+    }
+
+    internal fun reply(key: String, text: String): Int {
+        val sbn = find(key) ?: return Rpc.STATUS_NOT_FOUND
+        val action = sbn.notification.actions?.firstOrNull { a -> a.remoteInputs?.any { it.allowFreeFormInput } == true }
+            ?: return Rpc.STATUS_CONFLICT
+        val inputs = action.remoteInputs ?: return Rpc.STATUS_CONFLICT
+        val results = Bundle().apply {
+            inputs.filter { it.allowFreeFormInput }.forEach { putCharSequence(it.resultKey, text) }
+        }
+        val fill = Intent().addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+        RemoteInput.addResultsToIntent(inputs, fill, results)
+        RemoteInput.setResultsSource(fill, RemoteInput.SOURCE_FREE_FORM_INPUT)
+        return send(action.actionIntent, fill)
+    }
+
+    internal fun action(key: String, index: Int): Int {
+        val sbn = find(key) ?: return Rpc.STATUS_NOT_FOUND
+        val action = sbn.notification.actions?.getOrNull(index) ?: return Rpc.STATUS_NOT_FOUND
+        // Free-form actions need text; they go through notif.reply.
+        if (action.remoteInputs?.any { it.allowFreeFormInput } == true) return Rpc.STATUS_CONFLICT
+        return send(action.actionIntent, null)
+    }
+
+    internal fun dismiss(key: String): Int {
+        val sbn = find(key) ?: return Rpc.STATUS_NOT_FOUND
+        if (!sbn.isClearable) return Rpc.STATUS_CONFLICT
+        cancelNotification(key)
+        return Rpc.STATUS_OK
+    }
+
+    internal fun clearAll(): Int {
+        cancelAllNotifications()
+        return Rpc.STATUS_OK
+    }
+
+    private fun send(pi: PendingIntent?, fill: Intent?): Int {
+        pi ?: return Rpc.STATUS_CONFLICT
+        val options = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ActivityOptions.makeBasic()
+                .setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED)
+                .toBundle()
+        } else {
+            null
+        }
+        return try {
+            pi.send(this, 0, fill, null, null, null, options)
+            Rpc.STATUS_OK
+        } catch (_: PendingIntent.CanceledException) {
+            Rpc.STATUS_GONE
+        }
+    }
+
+    companion object {
+        private const val EXTRA_APP_INFO = "android.appInfo"
+
+        @Volatile
+        private var instance: NotificationRelayService? = null
+
+        /** True between `onListenerConnected` and `onListenerDisconnected`. */
+        @Volatile
+        var bound = false
+            private set(value) {
+                val changed = field != value
+                field = value
+                if (changed) CompanionLiveState.changed()
+            }
+
+        /** Ordered, off the main thread (socket writes are not allowed there). */
+        private val pushExecutor = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "conduit-notif-push").apply { isDaemon = true }
+        }
+
+        /** Task 14: `Updated` pushes are throttled per key; touched only on [pushExecutor]. */
+        private val coalescer = NotificationCoalescer(
+            clock = { SystemClock.elapsedRealtime() },
+            schedule = { delayMs, task -> pushExecutor.schedule(task, delayMs, TimeUnit.MILLISECONDS) },
+            sink = { CompanionService.pushNotification(it) },
+        )
+
+        private fun dispatch(event: NotificationEvent) {
+            pushExecutor.execute { coalescer.submit(event) }
+        }
+
+        fun isGranted(context: Context): Boolean =
+            NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
+
+        /** Granted but not bound happens after process restarts; ask the system to bind again. */
+        fun requestRebindIfNeeded(context: Context) {
+            if (!bound && isGranted(context)) {
+                runCatching { requestRebind(ComponentName(context, NotificationRelayService::class.java)) }
+            }
+        }
+
+        fun backend(context: Context): NotificationBackend = RelayBackend(context.applicationContext)
+    }
+
+    private class RelayBackend(private val context: Context) : NotificationBackend {
+        private fun svc(): NotificationRelayService? = instance?.takeIf { bound }
+
+        override fun snapshot() = svc()?.snapshot() ?: NotificationSnapshot(false, emptyList())
+        override fun reply(key: String, text: String) = svc()?.reply(key, text) ?: Rpc.STATUS_UNAVAILABLE
+        override fun action(key: String, index: Int) = svc()?.action(key, index) ?: Rpc.STATUS_UNAVAILABLE
+        override fun dismiss(key: String) = svc()?.dismiss(key) ?: Rpc.STATUS_UNAVAILABLE
+        override fun clearAll() = svc()?.clearAll() ?: Rpc.STATUS_UNAVAILABLE
+
+        override fun permissions() = PermissionsState(
+            notificationListenerGranted = isGranted(context),
+            notificationListenerBound = bound,
+            postNotificationsGranted = NotificationManagerCompat.from(context).areNotificationsEnabled(),
+            allFilesAccess = AndroidVfsBackend.hasAllFilesAccess(),
+        )
+    }
+}

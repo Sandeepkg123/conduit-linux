@@ -1,0 +1,525 @@
+import Foundation
+
+// Pure value types describing one scrcpy 5.0.1 session. No I/O: `ScrcpyCommandBuilder` turns a
+// config into an argument array (never a shell string), and `ScrcpySessionManager` runs it.
+
+public enum ScrcpyVideoCodec: String, Sendable, CaseIterable {
+    case h264
+    case h265
+}
+
+/// SDL render driver hint. Metal is the default on macOS.
+public enum ScrcpyRenderDriver: String, Sendable, CaseIterable {
+    case metal
+    case opengl
+    case software
+}
+
+/// `--capture-orientation` lock for screen mirroring.
+public enum ScrcpyRotationLock: Equatable, Sendable {
+    /// Follows the phone's display rotation (scrcpy default).
+    case unlocked
+    /// Locked to whatever the display orientation is at launch (`@`).
+    case initial
+    /// Locked relative to the natural orientation (`@0`, `@90`, `@180`, `@270`).
+    case locked(degrees: Int)
+}
+
+public enum ScrcpyQualityPreset: String, Sendable, CaseIterable {
+    case balanced
+    case sharp
+    case lowLatency
+    /// Applied automatically on the Wi-Fi bridge when the user is on untouched Balanced. The
+    /// quality chips list their presets explicitly and do not offer this one.
+    case wifi
+}
+
+public struct ScrcpyScreenOptions: Equatable, Sendable {
+    /// Longest side in pixels (`--max-size`); `nil` keeps the native resolution.
+    public var maxSize: Int?
+    public var maxFPS: Int?
+    /// Video bit rate in bits per second.
+    public var bitRate: Int?
+    public var codec: ScrcpyVideoCodec
+    public var renderDriver: ScrcpyRenderDriver
+    public var rotationLock: ScrcpyRotationLock
+    public var flexDisplay: Bool
+    public var audioEnabled: Bool
+    public var stayAwake: Bool
+    public var screenOff: Bool
+    public var alwaysOnTop: Bool
+    public var borderless: Bool
+    /// Absolute `.mp4` / `.mkv` path for `--record`.
+    public var recordPath: String?
+
+    public init(
+        maxSize: Int? = nil,
+        maxFPS: Int? = nil,
+        bitRate: Int? = nil,
+        codec: ScrcpyVideoCodec = .h264,
+        renderDriver: ScrcpyRenderDriver = .metal,
+        rotationLock: ScrcpyRotationLock = .unlocked,
+        flexDisplay: Bool = false,
+        audioEnabled: Bool = true,
+        stayAwake: Bool = false,
+        screenOff: Bool = false,
+        alwaysOnTop: Bool = false,
+        borderless: Bool = false,
+        recordPath: String? = nil
+    ) {
+        self.maxSize = maxSize
+        self.maxFPS = maxFPS
+        self.bitRate = bitRate
+        self.codec = codec
+        self.renderDriver = renderDriver
+        self.rotationLock = rotationLock
+        self.flexDisplay = flexDisplay
+        self.audioEnabled = audioEnabled
+        self.stayAwake = stayAwake
+        self.screenOff = screenOff
+        self.alwaysOnTop = alwaysOnTop
+        self.borderless = borderless
+        self.recordPath = recordPath
+    }
+
+    public static func preset(_ preset: ScrcpyQualityPreset) -> ScrcpyScreenOptions {
+        ScrcpyScreenOptions().applying(preset)
+    }
+
+    /// Replaces only the quality knobs (size, fps, bit rate, codec). The render driver, rotation
+    /// lock and every window / power option are kept, so switching presets never drops a pinned
+    /// Metal renderer or rotation.
+    public func applying(_ preset: ScrcpyQualityPreset) -> ScrcpyScreenOptions {
+        var o = self
+        switch preset {
+        case .balanced:
+            o.maxSize = 1920
+            o.maxFPS = 60
+            o.bitRate = 8_000_000
+            o.codec = .h264
+        case .sharp:
+            o.maxSize = nil
+            o.maxFPS = 60
+            o.bitRate = 16_000_000
+            o.codec = .h265
+        case .lowLatency:
+            o.maxSize = 1280
+            o.maxFPS = 60
+            o.bitRate = 4_000_000
+            o.codec = .h264
+        case .wifi:
+            o.maxSize = 1600
+            o.maxFPS = 60
+            o.bitRate = 6_000_000
+            o.codec = .h264
+        }
+        return o
+    }
+
+    /// The quality knobs are exactly Balanced's, i.e. the user has not chosen anything else.
+    public var isUntouchedBalanced: Bool {
+        applying(.balanced) == self
+    }
+}
+
+/// `--window-x/-y/-width/-height`: content rect in points, origin at the top-left of the primary screen.
+public struct ScrcpyWindowFrame: Equatable, Sendable {
+    public var x: Int
+    public var y: Int
+    public var width: Int
+    public var height: Int
+
+    public init(x: Int, y: Int, width: Int, height: Int) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+}
+
+/// `--mouse`: `sdk` keeps the Mac pointer free (so it can reach Conduit's taskbar); `uhid`
+/// captures it inside the window.
+public enum ScrcpyMouseMode: String, Sendable, CaseIterable {
+    case sdk
+    case uhid
+}
+
+/// `--display-ime-policy` for scrcpy's virtual display.
+public enum ScrcpyDisplayImePolicy: String, Sendable, CaseIterable {
+    case local
+    case fallback
+    case hide
+}
+
+/// 1-Click PC Mode: a separate virtual display sized like a desktop monitor. Optional fields add
+/// their flag only when set.
+public struct ScrcpyDesktopOptions: Equatable, Sendable {
+    public var width: Int
+    public var height: Int
+    public var dpi: Int
+    public var renderDriver: ScrcpyRenderDriver
+    public var audioEnabled: Bool
+    public var startApp: String?
+    public var codec: ScrcpyVideoCodec?
+    /// Video bit rate in bits per second.
+    public var bitRate: Int?
+    public var maxFPS: Int?
+    public var windowFrame: ScrcpyWindowFrame?
+    public var borderless: Bool
+    public var keyboard: ScrcpyKeyboardMode?
+    public var mouse: ScrcpyMouseMode?
+    /// `--mouse-bind`, e.g. `++++:bhsn` forwards every click and keeps the shortcuts on Shift.
+    public var mouseBind: String?
+    public var imePolicy: ScrcpyDisplayImePolicy?
+    /// `--no-vd-destroy-content`: apps move to the phone screen when PC Mode closes.
+    public var moveAppsToPhoneOnClose: Bool
+    /// `false` adds `--no-vd-system-decorations`: no system bars and no OEM home on the display.
+    public var systemDecorations: Bool
+
+    public init(width: Int = 1920, height: Int = 1080, dpi: Int = 160,
+                renderDriver: ScrcpyRenderDriver = .metal, audioEnabled: Bool = true,
+                startApp: String? = nil, codec: ScrcpyVideoCodec? = nil, bitRate: Int? = nil, maxFPS: Int? = nil,
+                windowFrame: ScrcpyWindowFrame? = nil, borderless: Bool = false,
+                keyboard: ScrcpyKeyboardMode? = nil, mouse: ScrcpyMouseMode? = nil, mouseBind: String? = nil,
+                imePolicy: ScrcpyDisplayImePolicy? = nil, moveAppsToPhoneOnClose: Bool = false,
+                systemDecorations: Bool = true) {
+        self.width = width
+        self.height = height
+        self.dpi = dpi
+        self.renderDriver = renderDriver
+        self.audioEnabled = audioEnabled
+        self.startApp = startApp
+        self.codec = codec
+        self.bitRate = bitRate
+        self.maxFPS = maxFPS
+        self.windowFrame = windowFrame
+        self.borderless = borderless
+        self.keyboard = keyboard
+        self.mouse = mouse
+        self.mouseBind = mouseBind
+        self.imePolicy = imePolicy
+        self.moveAppsToPhoneOnClose = moveAppsToPhoneOnClose
+        self.systemDecorations = systemDecorations
+    }
+
+    /// Bit rate cap on the encrypted Wi-Fi bridge.
+    public static let bridgeBitRate = ScrcpyRouteTuning.bridgeMaxBitRate
+}
+
+public enum ScrcpyCameraFacing: String, Sendable, CaseIterable {
+    case back
+    case front
+
+    public var toggled: ScrcpyCameraFacing { self == .back ? .front : .back }
+}
+
+public enum ScrcpyCameraAspectRatio: Equatable, Sendable {
+    case sensor
+    case ratio(width: Int, height: Int)
+
+    public static let fourByThree = ScrcpyCameraAspectRatio.ratio(width: 4, height: 3)
+    public static let sixteenByNine = ScrcpyCameraAspectRatio.ratio(width: 16, height: 9)
+}
+
+/// `--record-format` for a camera recording. MKV stays playable if the recording is cut off.
+public enum ScrcpyRecordFormat: String, Sendable, CaseIterable {
+    case mp4
+    case mkv
+
+    /// The format a `.mp4` / `.mkv` path implies (case-insensitive), nil for anything else.
+    public init?(pathExtension: String) {
+        self.init(rawValue: pathExtension.lowercased())
+    }
+}
+
+public struct ScrcpyCameraOptions: Equatable, Sendable {
+    public var facing: ScrcpyCameraFacing
+    public var aspectRatio: ScrcpyCameraAspectRatio?
+    /// Longest side cap (`--max-size`); keeps high-MP phone cameras within hardware encoder limits.
+    public var maxSize: Int?
+    /// Initial zoom (1.0 = no zoom); `nil` leaves the camera default.
+    public var zoom: Double?
+    /// Back lens only; ignored for the front camera.
+    public var torch: Bool
+    /// `--capture-orientation` value: "0", "90", "180" or "270".
+    public var captureOrientation: String
+    public var renderDriver: ScrcpyRenderDriver
+    /// Plays the phone microphone on the Mac. Off by default.
+    public var audioEnabled: Bool
+    /// Absolute `.mp4` / `.mkv` path for `--record`; nil previews without recording.
+    public var recordPath: String?
+    /// `--record-format`; nil lets scrcpy pick from the extension. Must match the extension.
+    public var recordFormat: ScrcpyRecordFormat?
+    /// Records the phone microphone with the video (`--audio-source=mic`). Only read while
+    /// recording; a recording without it is video only.
+    public var recordAudio: Bool
+
+    public init(facing: ScrcpyCameraFacing = .back, aspectRatio: ScrcpyCameraAspectRatio? = nil, maxSize: Int? = nil,
+                zoom: Double? = nil, torch: Bool = false, captureOrientation: String = "0",
+                renderDriver: ScrcpyRenderDriver = .metal, audioEnabled: Bool = false,
+                recordPath: String? = nil, recordFormat: ScrcpyRecordFormat? = nil, recordAudio: Bool = false) {
+        self.facing = facing
+        self.aspectRatio = aspectRatio
+        self.maxSize = maxSize
+        self.zoom = zoom
+        self.torch = torch
+        self.captureOrientation = captureOrientation
+        self.renderDriver = renderDriver
+        self.audioEnabled = audioEnabled
+        self.recordPath = recordPath
+        self.recordFormat = recordFormat
+        self.recordAudio = recordAudio
+    }
+
+    public var isRecording: Bool { recordPath != nil }
+
+    /// The microphone is captured: for the recording while one runs, else for playback.
+    public var capturesAudio: Bool { isRecording ? recordAudio : audioEnabled }
+
+    /// The captured microphone is also played on the Mac.
+    public var playsAudio: Bool { capturesAudio && audioEnabled }
+
+    /// The same camera settings without any recording fields.
+    public var previewOnly: ScrcpyCameraOptions {
+        var o = self
+        o.recordPath = nil
+        o.recordFormat = nil
+        o.recordAudio = false
+        return o
+    }
+}
+
+/// One phone app in its own virtual display window.
+public struct ScrcpyAppWindowOptions: Equatable, Sendable {
+    public var package: String
+    public var width: Int?
+    public var height: Int?
+    public var dpi: Int?
+    public var renderDriver: ScrcpyRenderDriver
+    public var keyboard: ScrcpyKeyboardMode?
+    public var mouse: ScrcpyMouseMode?
+    /// `--mouse-bind`, e.g. `++++:bhsn` forwards every click and keeps the shortcuts on Shift.
+    public var mouseBind: String?
+    public var imePolicy: ScrcpyDisplayImePolicy?
+
+    public init(package: String, width: Int? = nil, height: Int? = nil, dpi: Int? = nil,
+                renderDriver: ScrcpyRenderDriver = .metal, keyboard: ScrcpyKeyboardMode? = nil,
+                mouse: ScrcpyMouseMode? = nil, mouseBind: String? = nil, imePolicy: ScrcpyDisplayImePolicy? = nil) {
+        self.package = package
+        self.width = width
+        self.height = height
+        self.dpi = dpi
+        self.renderDriver = renderDriver
+        self.keyboard = keyboard
+        self.mouse = mouse
+        self.mouseBind = mouseBind
+        self.imePolicy = imePolicy
+    }
+
+    /// The App Window Conduit opens from the Apps tab: a phone-sized display (vivo's launcher
+    /// stays stable at that size, CP2-1) with the G5 input defaults: a real HID keyboard whose soft
+    /// keyboard shows in the window (`--display-ime-policy=local`), and an SDK mouse that forwards
+    /// every button (right-click is BUTTON_SECONDARY; Shift+click keeps Back / Home).
+    public static func conduitDefault(package: String) -> ScrcpyAppWindowOptions {
+        ScrcpyAppWindowOptions(package: package, keyboard: .uhid, mouse: .sdk, mouseBind: "++++:bhsn", imePolicy: .local)
+    }
+}
+
+/// Window titles of Conduit's own scrcpy windows. PC Mode and App Windows share the
+/// `Conduit · ` prefix, so a window manager rule such as AeroSpace's `^Conduit · ` floats them.
+public enum ConduitWindowTitle {
+    public static let prefix = "Conduit · "
+    public static let pcMode = prefix + "PC Mode"
+    /// Longest app name kept, in characters; longer names end with `…`.
+    public static let maxNameCharacters = 64
+    /// Unicode scalars kept in the name, so the whole title stays within scrcpy's 128-scalar cap
+    /// even for emoji sequences.
+    static let maxNameScalars = 100
+
+    /// `Conduit · <name>`: control characters, bidi controls and invisible separators removed,
+    /// whitespace runs and line breaks collapsed to one space, trimmed and capped.
+    /// An empty result falls back to `fallback` (the package name), then to `App`.
+    public static func appWindow(name: String, fallback: String) -> String {
+        prefix + (cleanName(name) ?? cleanName(fallback) ?? "App")
+    }
+
+    /// Bidi embeddings, overrides and isolates, directional marks, and invisible separators
+    /// (zero-width space, word joiner, BOM). Joiners (ZWJ, ZWNJ) are kept: emoji and scripts use them.
+    static func isDropped(_ s: Unicode.Scalar) -> Bool {
+        switch s.value {
+        case 0x061C, 0x200B, 0x200E, 0x200F, 0x202A...0x202E, 0x2060, 0x2066...0x2069, 0xFEFF: return true
+        default: break
+        }
+        switch s.properties.generalCategory {
+        case .control, .unassigned, .surrogate, .privateUse: return true
+        default: return false
+        }
+    }
+
+    static func cleanName(_ raw: String) -> String? {
+        var scalars = String.UnicodeScalarView()
+        var pendingSpace = false
+        for s in raw.unicodeScalars {
+            // Tabs, line breaks (\n, U+2028) and every space become one space between words.
+            if s.properties.isWhitespace {
+                pendingSpace = !scalars.isEmpty
+                continue
+            }
+            if isDropped(s) { continue }
+            if pendingSpace {
+                scalars.append(" ")
+                pendingSpace = false
+            }
+            scalars.append(s)
+        }
+        let cleaned = String(scalars)
+        guard !cleaned.isEmpty else { return nil }
+        var out = ""
+        var count = 0
+        var scalarCount = 0
+        for ch in cleaned {
+            let n = ch.unicodeScalars.count
+            guard count < maxNameCharacters, scalarCount + n <= maxNameScalars else {
+                return out.trimmingCharacters(in: .whitespaces) + "…"
+            }
+            out.append(ch)
+            count += 1
+            scalarCount += n
+        }
+        return out
+    }
+}
+
+public enum ScrcpyMode: Equatable, Sendable {
+    case screen(ScrcpyScreenOptions)
+    case desktop(ScrcpyDesktopOptions)
+    case camera(ScrcpyCameraOptions)
+    case appWindow(ScrcpyAppWindowOptions)
+}
+
+/// `--keyboard`: `uhid` simulates a real HID keyboard (full key repeat, shortcuts, IME-free
+/// typing); `sdk` injects Android key events.
+public enum ScrcpyKeyboardMode: String, Sendable, CaseIterable {
+    case sdk
+    case uhid
+}
+
+/// Extra flags for a session that runs over Wi-Fi through the encrypted ADB bridge: a small
+/// jitter buffer and a real HID keyboard. `nil` fields leave scrcpy's defaults.
+public struct ScrcpyWifiTuning: Equatable, Sendable {
+    public var keyboard: ScrcpyKeyboardMode?
+    /// `--video-buffer` in ms: smooths Wi-Fi jitter at the cost of that much latency.
+    public var videoBufferMs: Int?
+    /// `--audio-buffer` in ms (scrcpy's default is 50).
+    public var audioBufferMs: Int?
+    /// `--video-bit-rate` for the modes that set none of their own (Camera, App Windows). Mirror
+    /// and PC Mode carry their (capped) bit rate in their options instead.
+    public var maxBitRate: Int?
+
+    public init(keyboard: ScrcpyKeyboardMode? = nil, videoBufferMs: Int? = nil, audioBufferMs: Int? = nil,
+                maxBitRate: Int? = nil) {
+        self.keyboard = keyboard
+        self.videoBufferMs = videoBufferMs
+        self.audioBufferMs = audioBufferMs
+        self.maxBitRate = maxBitRate
+    }
+
+    /// Defaults for the encrypted Wi-Fi bridge.
+    public static let bridge = ScrcpyWifiTuning(keyboard: .uhid, videoBufferMs: ScrcpyRouteTuning.bridgeMinVideoBufferMs,
+                                                audioBufferMs: 80, maxBitRate: ScrcpyRouteTuning.bridgeMaxBitRate)
+}
+
+/// How a session's picture is tuned for the route it runs on (HANDOFF A3 / 10.3).
+///
+/// - USB: nothing changes; the flags stay byte-identical.
+/// - Encrypted Wi-Fi bridge, every stream (Mirror, PC Mode, Camera, App Windows): at most
+///   8 Mbit/s and at least a 50 ms video buffer, plus the HID keyboard.
+/// - Mirror only: at most 1600 px on the long side (untouched Balanced also takes the gentler Wi-Fi
+///   preset). PC Mode keeps its virtual display geometry and Camera (Recording) its resolution.
+public enum ScrcpyRouteTuning {
+    public enum Route: Equatable, Sendable {
+        case usb
+        case bridge
+    }
+
+    /// Bit rate cap on the encrypted Wi-Fi bridge.
+    public static let bridgeMaxBitRate = 8_000_000
+    /// Smallest `--video-buffer` on the bridge.
+    public static let bridgeMinVideoBufferMs = 50
+    /// Longest side of a Mirror picture on the bridge.
+    public static let mirrorBridgeMaxSize = 1600
+
+    public static func route(forSerial serial: String?, isBridgeSerial: (String) -> Bool) -> Route {
+        guard let serial, isBridgeSerial(serial) else { return .usb }
+        return .bridge
+    }
+
+    public static func apply(_ config: ScrcpyConfig, route: Route) -> ScrcpyConfig {
+        guard route == .bridge else { return config }
+        var c = config
+        var tuning = c.wifiTuning ?? .bridge
+        tuning.videoBufferMs = max(tuning.videoBufferMs ?? 0, bridgeMinVideoBufferMs)
+        tuning.maxBitRate = min(tuning.maxBitRate ?? bridgeMaxBitRate, bridgeMaxBitRate)
+        c.wifiTuning = tuning
+        switch c.mode {
+        case .screen(var o):
+            if o.isUntouchedBalanced { o = o.applying(.wifi) }
+            o.bitRate = capped(o.bitRate)
+            o.maxSize = min(o.maxSize ?? mirrorBridgeMaxSize, mirrorBridgeMaxSize)
+            c.mode = .screen(o)
+        case .desktop(var o):
+            // Bit rate only: the virtual display's size and density are PC Mode's layout.
+            o.bitRate = capped(o.bitRate)
+            c.mode = .desktop(o)
+        case .camera, .appWindow:
+            // Capped through `tuning.maxBitRate`; their resolution is left alone.
+            break
+        }
+        return c
+    }
+
+    /// `nil` (scrcpy's default) becomes the cap explicitly, so the cap never depends on scrcpy's default.
+    static func capped(_ bitRate: Int?) -> Int {
+        min(bitRate ?? bridgeMaxBitRate, bridgeMaxBitRate)
+    }
+}
+
+public struct ScrcpyConfig: Equatable, Sendable {
+    public var mode: ScrcpyMode
+    /// adb serial; `nil` lets scrcpy pick the only connected device.
+    public var serial: String?
+    public var windowTitle: String?
+    /// Set for Wi-Fi bridge sessions; `nil` on USB keeps today's exact flags.
+    public var wifiTuning: ScrcpyWifiTuning?
+
+    public init(mode: ScrcpyMode, serial: String? = nil, windowTitle: String? = nil,
+                wifiTuning: ScrcpyWifiTuning? = nil) {
+        self.mode = mode
+        self.serial = serial
+        self.windowTitle = windowTitle
+        self.wifiTuning = wifiTuning
+    }
+
+    /// The `--record` file of a screen or camera session, nil when it does not record.
+    public var recordPath: String? {
+        switch mode {
+        case .screen(let o): return o.recordPath
+        case .camera(let o): return o.recordPath
+        case .desktop, .appWindow: return nil
+        }
+    }
+
+    /// Bridge tuning (`ScrcpyRouteTuning`, HANDOFF A3): the jitter buffer and HID keyboard, at most
+    /// 8 Mbit/s on every stream, and a Mirror picture of at most 1600 px (untouched Balanced takes
+    /// the gentler Wi-Fi preset). PC Mode geometry and Camera resolution are never changed.
+    public func tunedForBridge() -> ScrcpyConfig {
+        ScrcpyRouteTuning.apply(self, route: .bridge)
+    }
+}
+
+public enum ScrcpyConfigError: Error, Equatable, Sendable {
+    case invalidPackage
+    case invalidSerial
+    case invalidOrientation
+    case invalidValue(String)
+}

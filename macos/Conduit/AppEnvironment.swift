@@ -1,0 +1,235 @@
+import AppKit
+import ConduitHelpers
+import Combine
+import ConduitScrcpy
+
+/// Shared environment holding all live Slice 1–7.5 stores (incl. pairing and LAN discovery) and the PixelOS Monet theme store.
+/// Instantiated once in `AppDelegate` and injected into the workspace window via `.environmentObject()`.
+@MainActor
+final class AppEnvironment: ObservableObject {
+    let tunnel: TunnelModel
+    let pairing: PairingController
+    let lanDiscovery: LanDiscoveryController
+    let notifications: NotificationStore
+    let mounts: MountManager
+    let clipboard: ClipboardController
+    let screenshotHandoff: ScreenshotHandoffController
+    let handoff: HandoffController
+    let wireless: WirelessMediaController
+    let wirelessScrcpy: WirelessScrcpyController
+    let telemetry: TelemetryStore
+    let scrcpy: ScrcpySessionManager
+    let pcMode: PcModeController
+    let appWindows: AppWindowController
+    let camera: CameraController
+    /// Not forwarded into `objectWillChange`: its 1 s tick only re-renders views observing it.
+    /// Phase changes reach the rest of the UI through `notifyChanged()`.
+    let cameraRecording: CameraRecordingController
+    let appCatalog: AppCatalogStore
+    let fileBrowser: FileBrowserStore
+    /// The phone's flashlight while no camera preview holds the lens (Mirror tab Torch tile).
+    let flashlight: PhoneFlashlightController
+    let theme: PixelThemeStore
+    /// The Activity tab's feed. Not forwarded into `objectWillChange`: only that tab observes it.
+    let activity: ActivityStore
+    /// Menu bar shortcuts to the Workspace (section, Focus Search, shortcut recording).
+    let commands = WorkspaceCommands()
+
+    private var fileBrowserCancellable: AnyCancellable?
+    private var flashlightCancellable: AnyCancellable?
+    private var themeCancellable: AnyCancellable?
+    private var pairingCancellable: AnyCancellable?
+    private var lanCancellable: AnyCancellable?
+    private var handoffCancellable: AnyCancellable?
+    private var wirelessCancellable: AnyCancellable?
+    private var wirelessScrcpyCancellable: AnyCancellable?
+
+    init(tunnel: TunnelModel,
+         pairing: PairingController,
+         lanDiscovery: LanDiscoveryController,
+         notifications: NotificationStore,
+         mounts: MountManager,
+         clipboard: ClipboardController,
+         screenshotHandoff: ScreenshotHandoffController,
+         handoff: HandoffController,
+         wireless: WirelessMediaController,
+         wirelessScrcpy: WirelessScrcpyController,
+         telemetry: TelemetryStore,
+         scrcpy: ScrcpySessionManager,
+         pcMode: PcModeController,
+         appWindows: AppWindowController,
+         camera: CameraController,
+         cameraRecording: CameraRecordingController,
+         appCatalog: AppCatalogStore,
+         fileBrowser: FileBrowserStore,
+         flashlight: PhoneFlashlightController,
+         theme: PixelThemeStore,
+         activity: ActivityStore) {
+        self.tunnel = tunnel
+        self.pairing = pairing
+        self.lanDiscovery = lanDiscovery
+        self.notifications = notifications
+        self.mounts = mounts
+        self.clipboard = clipboard
+        self.screenshotHandoff = screenshotHandoff
+        self.handoff = handoff
+        self.wireless = wireless
+        self.wirelessScrcpy = wirelessScrcpy
+        self.telemetry = telemetry
+        self.scrcpy = scrcpy
+        self.pcMode = pcMode
+        self.appWindows = appWindows
+        self.camera = camera
+        self.cameraRecording = cameraRecording
+        self.appCatalog = appCatalog
+        self.fileBrowser = fileBrowser
+        self.flashlight = flashlight
+        self.theme = theme
+        self.activity = activity
+
+        fileBrowserCancellable = fileBrowser.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        flashlightCancellable = flashlight.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        themeCancellable = theme.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        pairingCancellable = pairing.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        lanCancellable = lanDiscovery.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        handoffCancellable = handoff.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        wirelessCancellable = wireless.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        wirelessScrcpyCancellable = wirelessScrcpy.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        cameraRecording.canRecord = { [weak self] in self?.canRecordCamera ?? false }
+    }
+
+    /// USB scrcpy, then stock scrcpy through the encrypted Wi-Fi bridge, then the encrypted
+    /// Wi-Fi H.264 fallback (after a phone restart, before the cable has re-armed the bridge).
+    var streamRoute: PhoneStreamRoute {
+        PhoneStreamRoute.choose(
+            tunnelActive: tunnel.state == .active,
+            wifiRoute: tunnel.isWifiRoute,
+            usbAdbAttached: tunnel.usbAdbAttached,
+            scrcpyAvailable: scrcpy.isAvailable,
+            bridgeReady: wirelessScrcpy.isReady
+        )
+    }
+
+    /// This Mac is on the phone's own Mobile Hotspot (its Wi-Fi gateway is the phone), whether the
+    /// tunnel runs over Wi-Fi or USB (R-34). Turning the phone's Wi-Fi on or Airplane Mode on can
+    /// stop the hotspot and cut the Mac's only link then.
+    var isPhoneHotspotLink: Bool { lanDiscovery.macIsOnPhoneHotspot }
+
+    /// adb reaches the phone (USB or the verified bridge): app launches and scrcpy work.
+    var adbReachable: Bool { tunnel.usbAdbAttached || wirelessScrcpy.isReady }
+
+    var isMirroring: Bool { scrcpy.isRunning(.screen) || wireless.isActive(.mirror) }
+    var isCameraRunning: Bool { camera.isRunning || wireless.isActive(.camera) }
+
+    /// Camera recording runs scrcpy `--record` (USB or Wireless scrcpy). The encrypted H.264
+    /// fallback camera has no recorder, and it holds the phone camera while it runs.
+    var canRecordCamera: Bool { streamRoute.isScrcpy && !wireless.isActive(.camera) }
+
+    /// Mirror Screen: stops whatever runs, otherwise starts on the current route.
+    func toggleMirror(_ config: ScrcpyConfig) {
+        if wireless.isActive(.mirror) { return wireless.stop() }
+        if scrcpy.isRunning(.screen) { return scrcpy.stop(.screen) }
+        switch streamRoute {
+        case .wirelessH264: wireless.startMirror()
+        case .usbScrcpy, .bridgeScrcpy: Task { try? await scrcpy.start(.screen, config: config) }
+        case .unavailable: break
+        }
+    }
+
+    /// Phone Camera: same routing as Mirror Screen.
+    func toggleCamera() {
+        if wireless.isActive(.camera) { return wireless.stop() }
+        if camera.isRunning { return camera.toggle() }
+        // A lit flashlight stays lit: the camera starts with its torch on (opening the lens
+        // turns the flashlight off on the phone), and an unlit one starts the camera dark.
+        let keepLight = flashlight.isOn
+        switch streamRoute {
+        case .wirelessH264:
+            wireless.startCamera(torch: keepLight)
+        case .usbScrcpy, .bridgeScrcpy:
+            camera.torch = keepLight
+            camera.toggle()
+        case .unavailable: break
+        }
+    }
+
+    // MARK: Torch (Mirror tab)
+
+    /// Who drives the Torch tile right now: the running camera, else the phone's flashlight.
+    var torchRoute: PhoneTorchRoute {
+        PhoneTorchRoute.choose(
+            wirelessCameraActive: wireless.isActive(.camera),
+            scrcpyCameraRunning: camera.isRunning,
+            tunnelActive: tunnel.state == .active
+        )
+    }
+
+    private var cameraTorchLocked: Bool { cameraRecording.isActive || camera.isRecordingLocked }
+
+    var isTorchOn: Bool {
+        switch torchRoute {
+        case .wirelessCamera: return wireless.torch && wireless.torchAvailable && wireless.lens == .back
+        case .scrcpyCamera: return camera.torch && camera.facing == .back
+        case .flashlight: return flashlight.isOn
+        case .unavailable: return false
+        }
+    }
+
+    var canToggleTorch: Bool {
+        switch torchRoute {
+        case .wirelessCamera: return wireless.torchAvailable && wireless.lens == .back
+        case .scrcpyCamera: return camera.facing == .back && !cameraTorchLocked
+        case .flashlight: return flashlight.available != false && !flashlight.isBusy
+        case .unavailable: return false
+        }
+    }
+
+    var torchStatus: String {
+        switch torchRoute {
+        case .wirelessCamera:
+            if wireless.lens == .front { return "Available on the back camera only" }
+            if !wireless.torchAvailable { return "No flash on this lens" }
+            return wireless.torch ? "Camera light on" : "Tap to light the camera"
+        case .scrcpyCamera:
+            if camera.facing == .front { return "Available on the back camera only" }
+            if cameraTorchLocked { return "Locked while recording" }
+            return camera.torch ? "Camera light on" : "Tap to light the camera (restarts the preview)"
+        case .flashlight:
+            if flashlight.isBusy { return "Switching…" }
+            if let problem = flashlight.problem { return problem }
+            return flashlight.isOn ? "Phone flashlight on" : "Tap to switch on the phone's flashlight"
+        case .unavailable:
+            return "Connect your phone to use the flashlight"
+        }
+    }
+
+    func toggleTorch() {
+        guard canToggleTorch else { return }
+        switch torchRoute {
+        case .wirelessCamera: wireless.torch.toggle()
+        case .scrcpyCamera: camera.torch.toggle()
+        case .flashlight: flashlight.toggle()
+        case .unavailable: break
+        }
+    }
+
+    func notifyChanged() {
+        objectWillChange.send()
+    }
+}

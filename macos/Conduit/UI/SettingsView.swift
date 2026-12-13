@@ -1,0 +1,736 @@
+import ConduitHelpers
+import SwiftUI
+
+/// PixelOS Settings: Wallpaper & Style Monet engine, live phone permissions checklist,
+/// continuity preferences, local tools detection, and clean local-only About card.
+struct SettingsView: View {
+    @EnvironmentObject private var env: AppEnvironment
+    @Environment(\.pixelPalette) private var palette
+    @State private var confirmingUnpair = false
+
+    private static let localNetworkSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork"
+    )
+
+    private var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    headerBar
+                    pairingSection
+                    wirelessScrcpySection
+                    ThemeStudioCard()
+                    permissionsSection
+                    preferencesSection
+                    pcModeSection
+                    KeyboardShortcutsSection()
+                    toolsSection
+                    aboutCard
+                }
+                .padding(.horizontal, 28)
+                .padding(.top, 20)
+                .padding(.bottom, PixelLayout.floatingNavClearance)
+            }
+            // Focus Search (⌘F) jumps to the shortcut editor's search field.
+            .onReceive(env.commands.requests) { request in
+                guard request == .focusSearch else { return }
+                withAnimation(PixelMotion.defaultSpatial) {
+                    proxy.scrollTo(KeyboardShortcutsSection.scrollID, anchor: .top)
+                }
+            }
+            .onAppear {
+                // A ⌘F that opened the Workspace (A2); the shortcut search takes the focus itself.
+                guard env.commands.hasPendingFocusSearch else { return }
+                DispatchQueue.main.async {
+                    proxy.scrollTo(KeyboardShortcutsSection.scrollID, anchor: .top)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onAppear {
+            // R-43: asked once per session (Refresh and the session start ask again).
+            if env.tunnel.state == .active {
+                env.notifications.refreshPermissionsIfStale()
+            }
+        }
+    }
+
+    // MARK: - Header
+
+    @ViewBuilder
+    private var headerBar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Settings")
+                .font(PixelTypography.headlineMedium)
+                .foregroundStyle(palette.onSurface)
+            Text("Pairing & wireless, wallpaper & style, phone permissions, continuity toggles, keyboard shortcuts & local tools")
+                .font(PixelTypography.bodyMedium)
+                .foregroundStyle(palette.onSurfaceVariant)
+        }
+    }
+
+    // MARK: - Device Pairing & Wireless
+
+    @ViewBuilder
+    private var pairingSection: some View {
+        let pairing = env.pairing
+        VStack(alignment: .leading, spacing: 10) {
+            Text("DEVICE PAIRING & WIRELESS")
+                .font(PixelTypography.labelSmall)
+                .foregroundStyle(palette.onSurfaceVariant)
+
+            PixelSegmentedGroup {
+                PixelGroupRow(position: .first) {
+                    HStack(spacing: 14) {
+                        circularBadge("smartphone", highlighted: pairing.isPaired)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(pairing.isPaired ? (pairing.pairedDeviceName ?? "Paired phone") : "No phone paired")
+                                .font(PixelTypography.titleMedium)
+                                .foregroundStyle(palette.onSurface)
+                            if let peerId = pairing.pairedPeerId {
+                                HStack(spacing: 10) {
+                                    detailLabel("Peer", AdbDeviceList.truncatedPeerId(peerId))
+                                        .help(peerId)
+                                    detailLabel("Last LAN", pairing.lastLanHost ?? "None yet")
+                                }
+                            } else {
+                                Text("Pair via QR to connect over encrypted Wi-Fi or USB")
+                                    .font(PixelTypography.bodyMedium)
+                                    .foregroundStyle(palette.onSurfaceVariant)
+                            }
+                        }
+                        Spacer()
+                        Observing(env.tunnel.latency) { _ in
+                            if let route = env.tunnel.routeBadge {
+                                statusChip(route, positive: true, isError: false)
+                            } else {
+                                statusChip(pairing.isPairing ? "Pairing…" : (pairing.isPaired ? "Paired" : "Not paired"),
+                                           positive: false, isError: false)
+                            }
+                        }
+                    }
+                }
+
+                PixelGroupRow(position: .middle) {
+                    HStack(spacing: 14) {
+                        circularBadge("sync_alt", highlighted: true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Connection Mode")
+                                .font(PixelTypography.titleMedium)
+                                .foregroundStyle(palette.onSurface)
+                            Text(connectionModeSubtitle)
+                                .font(PixelTypography.bodyMedium)
+                                .foregroundStyle(palette.onSurfaceVariant)
+                        }
+                        Spacer()
+                        transportModePicker
+                    }
+                }
+
+                if env.lanDiscovery.localNetworkDenied || env.tunnel.localNetworkBlocked {
+                    PixelGroupRow(position: .middle, baseColor: palette.errorContainer) {
+                        HStack(spacing: 14) {
+                            PixelIcon("warning", size: 20, isFilled: true)
+                                .foregroundStyle(palette.onErrorContainer)
+                                .frame(width: 40, height: 40)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Local Network access denied")
+                                    .font(PixelTypography.titleMedium)
+                                    .foregroundStyle(palette.onErrorContainer)
+                                Text("macOS is refusing Conduit's connections to your phone on this network. Allow Conduit under Privacy & Security › Local Network, then it reconnects by itself.")
+                                    .font(PixelTypography.bodyMedium)
+                                    .foregroundStyle(palette.onErrorContainer)
+                            }
+                            Spacer()
+                            PixelPillButton("Open Settings", icon: "open_in_new", role: .surface, height: 34) {
+                                if let url = Self.localNetworkSettingsURL {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                PixelGroupRow(position: .last) {
+                    HStack(spacing: 10) {
+                        PixelPillButton(pairing.isPairing ? "QR Pairing Open" : "Pair via QR",
+                                        icon: "qr_code_2", role: .primary, height: 38) {
+                            pairing.presentQrPairing()
+                        }
+                        PixelPillButton(pairing.isPaired ? "Rotate via Code" : "Pair via Code",
+                                        icon: "key", role: .tonal, height: 38) {
+                            pairing.requestPairViaCode()
+                        }
+                        .disabled(pairing.isPairing)
+                        Spacer()
+                        if pairing.isPaired {
+                            PixelPillButton("Unpair", icon: "link_off", role: .destructive, height: 38) {
+                                confirmingUnpair = true
+                            }
+                            .disabled(pairing.isPairing)
+                        }
+                    }
+                }
+            }
+            if let err = pairing.lastError, !err.isEmpty {
+                Text(err)
+                    .font(PixelTypography.labelMedium)
+                    .foregroundStyle(palette.error)
+                    .padding(.horizontal, 4)
+            }
+        }
+        .alert("Unpair \(pairing.pairedDeviceName ?? "phone")?", isPresented: $confirmingUnpair) {
+            Button("Unpair", role: .destructive) { pairing.unpair() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Removes the stored session key from Keychain and disconnects the tunnel.")
+        }
+    }
+
+    // MARK: - Wireless scrcpy
+
+    @ViewBuilder
+    private var wirelessScrcpySection: some View {
+        let w = env.wirelessScrcpy
+        VStack(alignment: .leading, spacing: 10) {
+            Text("WIRELESS SCRCPY")
+                .font(PixelTypography.labelSmall)
+                .foregroundStyle(palette.onSurfaceVariant)
+
+            PixelSegmentedGroup {
+                PixelGroupRow(position: .first) {
+                    HStack(spacing: 14) {
+                        circularBadge("wifi_tethering", highlighted: w.isReady)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Wireless scrcpy")
+                                .font(PixelTypography.titleMedium)
+                                .foregroundStyle(palette.onSurface)
+                            Text(w.statusDetail)
+                                .font(PixelTypography.bodyMedium)
+                                .foregroundStyle(palette.onSurfaceVariant)
+                        }
+                        Spacer()
+                        statusChip(w.statusLabel, positive: w.statusIsPositive, isError: w.lastError != nil)
+                        PixelSwitch(isOn: Binding(
+                            get: { w.isEnabled },
+                            set: { w.setEnabled($0) }
+                        ))
+                        .disabled(!w.canToggle)
+                    }
+                }
+
+                PixelGroupRow(position: .middle) {
+                    HStack(spacing: 10) {
+                        PixelPillButton(w.needsRearm ? "Re-arm via USB" : "Arm via USB", icon: "usb", role: .primary, height: 38) {
+                            w.arm()
+                        }
+                        .disabled(!w.canArm)
+                        .help("Moves adb to a random port in 49152–65535 and tells the phone to forward only to it. Needs the cable plugged in.")
+                        PixelPillButton("Disarm (adb usb)", icon: "link_off", role: .tonal, height: 38) {
+                            w.disarm()
+                        }
+                        .disabled(!w.canDisarm)
+                        .help("Closes the phone's adb port. Works over Wi-Fi without the cable.")
+                        Spacer()
+                        if let serial = w.bridgeSerial {
+                            detailLabel("adb", serial)
+                        }
+                    }
+                }
+
+                PixelGroupRow(position: .last) {
+                    HStack(spacing: 14) {
+                        circularBadge("timer", highlighted: w.idleAutoDisarm != .off)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Idle Auto-Disarm")
+                                .font(PixelTypography.titleMedium)
+                                .foregroundStyle(palette.onSurface)
+                            Text("Close the adb port after no scrcpy use. Re-arming needs the cable.")
+                                .font(PixelTypography.bodyMedium)
+                                .foregroundStyle(palette.onSurfaceVariant)
+                        }
+                        Spacer()
+                        PixelSegmentedButtons(
+                            IdleAutoDisarm.allCases.map { PixelSegment($0, $0.label) },
+                            selection: Binding(
+                                get: { w.idleAutoDisarm },
+                                set: { w.idleAutoDisarm = $0 }
+                            ),
+                            fillWidth: false,
+                            height: 34,
+                            trackColor: palette.surfaceContainerLow
+                        )
+                    }
+                }
+            }
+
+            if let err = w.lastError {
+                Text(err)
+                    .font(PixelTypography.labelMedium)
+                    .foregroundStyle(palette.error)
+                    .padding(.horizontal, 4)
+            } else if let notice = w.notice {
+                Text(notice)
+                    .font(PixelTypography.labelMedium)
+                    .foregroundStyle(palette.onSurfaceVariant)
+                    .padding(.horizontal, 4)
+            }
+            Text("All scrcpy traffic stays inside the encrypted Conduit tunnel. While armed, the phone's adb port is open on every network it joins until you disarm or it restarts; other devices can only ask the phone to approve them for USB debugging.")
+                .font(PixelTypography.labelSmall)
+                .foregroundStyle(palette.onSurfaceVariant)
+                .padding(.horizontal, 4)
+        }
+    }
+
+    private var connectionModeSubtitle: String {
+        switch env.tunnel.transportMode {
+        case .auto: return "USB when plugged in, otherwise encrypted Wi-Fi"
+        case .usbOnly: return "Only connect through adb forward over USB"
+        case .wifiOnly: return "Only connect over the encrypted local network"
+        }
+    }
+
+    private var transportModePicker: some View {
+        PixelSegmentedButtons(
+            [
+                PixelSegment(TransportMode.auto, "Auto"),
+                PixelSegment(TransportMode.usbOnly, "USB Only"),
+                PixelSegment(TransportMode.wifiOnly, "Wi-Fi Only"),
+            ],
+            selection: Binding(
+                get: { env.tunnel.transportMode },
+                set: { env.tunnel.setTransportMode($0) }
+            ),
+            fillWidth: false,
+            height: 34,
+            trackColor: palette.surfaceContainerLow
+        )
+    }
+
+    private func detailLabel(_ label: String, _ value: String) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(PixelTypography.labelSmall)
+                .foregroundStyle(palette.onSurfaceVariant)
+            Text(value)
+                .font(PixelTypography.numeric(12, weight: .medium))
+                .foregroundStyle(palette.onSurface)
+                .lineLimit(1)
+                .textSelection(.enabled)
+        }
+    }
+
+    // MARK: - Permissions
+
+    @ViewBuilder
+    private var permissionsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("PHONE PERMISSIONS")
+                    .font(PixelTypography.labelSmall)
+                    .foregroundStyle(palette.onSurfaceVariant)
+                Spacer()
+                if env.notifications.isRefreshingPermissions {
+                    ProgressView().controlSize(.small)
+                }
+                PixelPillButton("Refresh", icon: "refresh", role: .tonal, height: 32) {
+                    env.notifications.refreshPermissions()
+                }
+                .disabled(env.tunnel.state != .active || env.notifications.isRefreshingPermissions)
+            }
+
+            if let error = env.notifications.permissionsError {
+                // R-41: the last good answer stays below; say why it may be out of date.
+                Text(env.notifications.permissions == nil
+                     ? "Could not read permissions: \(error)"
+                     : "Could not refresh (\(error)). Showing the last answer from the phone.")
+                    .font(PixelTypography.labelMedium)
+                    .foregroundStyle(palette.error)
+            }
+
+            PixelSegmentedGroup {
+                if let perms = env.notifications.permissions {
+                    permissionRow(
+                        "Notification Access",
+                        subtitle: "Read posted alerts and verification codes from phone",
+                        icon: "notifications_active",
+                        granted: perms.notificationListenerGranted,
+                        position: .first
+                    )
+                    permissionRow(
+                        "Notification Listener Bound",
+                        subtitle: "Android listener service actively bound to Conduit",
+                        icon: "link",
+                        granted: perms.notificationListenerBound,
+                        position: .middle
+                    )
+                    permissionRow(
+                        "Post Notifications",
+                        subtitle: "Show local companion foreground service status",
+                        icon: "chat",
+                        granted: perms.postNotificationsGranted,
+                        position: .middle
+                    )
+                    permissionRow(
+                        "All Files Access",
+                        subtitle: "Browse, upload, and mount shared storage over WebDAV",
+                        icon: "folder_shared",
+                        granted: perms.allFilesAccess,
+                        position: .middle
+                    )
+                } else {
+                    PixelGroupRow(position: .first) {
+                        HStack(spacing: 12) {
+                            circularBadge("shield", highlighted: false)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Phone Permissions")
+                                    .font(PixelTypography.titleMedium)
+                                    .foregroundStyle(palette.onSurface)
+                                Text(env.tunnel.state == .active ? "Tap Refresh to query permissions" : "Phone not connected")
+                                    .font(PixelTypography.bodyMedium)
+                                    .foregroundStyle(palette.onSurfaceVariant)
+                            }
+                            Spacer()
+                        }
+                    }
+                }
+
+                callAwarenessRow
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func permissionRow(_ title: String, subtitle: String, icon: String, granted: Bool, position: PixelSegmentPosition) -> some View {
+        PixelGroupRow(position: position) {
+            HStack(spacing: 14) {
+                circularBadge(icon, highlighted: granted)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(PixelTypography.titleMedium)
+                        .foregroundStyle(palette.onSurface)
+                    Text(subtitle)
+                        .font(PixelTypography.bodyMedium)
+                        .foregroundStyle(palette.onSurfaceVariant)
+                }
+
+                Spacer()
+
+                HStack(spacing: 5) {
+                    PixelIcon(granted ? "check_circle" : "warning", size: 15, isFilled: true)
+                    Text(granted ? "Granted" : "Not Granted")
+                        .font(PixelTypography.labelSmall)
+                }
+                .foregroundStyle(granted ? palette.onPrimaryContainer : palette.onErrorContainer)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(granted ? palette.primaryContainer : palette.errorContainer, in: Capsule())
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var callAwarenessRow: some View {
+        PixelGroupRow(position: .last) {
+            HStack(spacing: 14) {
+                let call = env.telemetry.call
+                let isEnabled = call?.enabled == true && call?.permissionGranted == true
+                circularBadge("call", highlighted: isEnabled)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Call Awareness")
+                        .font(PixelTypography.titleMedium)
+                        .foregroundStyle(palette.onSurface)
+                    Text("Detect incoming/active calls and answer or end from Mac")
+                        .font(PixelTypography.bodyMedium)
+                        .foregroundStyle(palette.onSurfaceVariant)
+                }
+
+                Spacer()
+
+                if let call {
+                    if !call.supported {
+                        statusChip("Unsupported", positive: false, isError: false)
+                    } else if !call.permissionGranted {
+                        statusChip("Permission Missing", positive: false, isError: true)
+                    } else if !call.enabled {
+                        statusChip("Disabled on Phone", positive: false, isError: false)
+                    } else {
+                        statusChip(call.canControl ? "Enabled (Full Control)" : "Enabled (Read Only)", positive: true, isError: false)
+                    }
+                } else {
+                    statusChip(env.tunnel.state == .active ? "Waiting for telemetry…" : "Phone not connected", positive: false, isError: false)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func statusChip(_ label: String, positive: Bool, isError: Bool) -> some View {
+        Text(label)
+            .font(PixelTypography.labelSmall)
+            .pixelNumericTransition(value: label)
+            .foregroundStyle(positive ? palette.onPrimaryContainer : (isError ? palette.onErrorContainer : palette.onSurfaceVariant))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(positive ? palette.primaryContainer : (isError ? palette.errorContainer : palette.surfaceContainerLow), in: Capsule())
+    }
+
+    // MARK: - Preferences
+
+    @ViewBuilder
+    private var preferencesSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("PREFERENCES")
+                .font(PixelTypography.labelSmall)
+                .foregroundStyle(palette.onSurfaceVariant)
+
+            PixelSegmentedGroup {
+                preferenceRow(
+                    "Auto-Sync Clipboard",
+                    subtitle: "Duplex sync between Mac and phone while connected",
+                    icon: "content_paste",
+                    position: .first,
+                    isOn: Binding(
+                        get: { env.clipboard.autoSyncEnabled },
+                        set: { env.clipboard.autoSyncEnabled = $0 }
+                    )
+                )
+                preferenceRow(
+                    "Floating Alerts",
+                    subtitle: "Show non-activating Pixel toast panels for incoming alerts",
+                    icon: "flip_to_front",
+                    position: .middle,
+                    isOn: Binding(
+                        get: { env.notifications.floatingAlertsEnabled },
+                        set: { env.notifications.floatingAlertsEnabled = $0 }
+                    )
+                )
+                preferenceRow(
+                    "Hide Sensitive Apps",
+                    subtitle: "Redact banking, wallet, authenticator, and password-manager alerts",
+                    icon: "visibility_off",
+                    position: .middle,
+                    isOn: Binding(
+                        get: { env.notifications.hideSensitiveApps },
+                        set: { env.notifications.hideSensitiveApps = $0 }
+                    )
+                )
+                preferenceRow(
+                    "Screenshot Handoff",
+                    subtitle: "Show floating preview panel immediately when you capture on phone",
+                    icon: "screenshot",
+                    position: .middle,
+                    isOn: Binding(
+                        get: { env.screenshotHandoff.enabled },
+                        set: { env.screenshotHandoff.setEnabled($0) }
+                    )
+                )
+                preferenceRow(
+                    "Auto-Copy Screenshots",
+                    subtitle: "Automatically copy full-resolution phone screenshots to Mac clipboard",
+                    icon: "content_copy",
+                    position: .last,
+                    isOn: Binding(
+                        get: { env.screenshotHandoff.autoCopyEnabled },
+                        set: { env.screenshotHandoff.autoCopyEnabled = $0 }
+                    )
+                )
+            }
+        }
+    }
+
+    // MARK: - PC Mode
+
+    @ViewBuilder
+    private var pcModeSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("PC MODE")
+                .font(PixelTypography.labelSmall)
+                .foregroundStyle(palette.onSurfaceVariant)
+
+            PixelSegmentedGroup {
+                preferenceRow(
+                    "Move Apps to Phone When PC Mode Closes",
+                    subtitle: "Off: apps on the PC Mode desktop close with it and the phone screen is untouched. Applies from the next PC Mode start.",
+                    icon: "desktop_windows",
+                    position: .first,
+                    isOn: Binding(
+                        get: { env.pcMode.settings.moveAppsToPhoneOnClose },
+                        set: { env.pcMode.settings.moveAppsToPhoneOnClose = $0 }
+                    )
+                )
+                PixelGroupRow(position: .last) {
+                    HStack(spacing: 14) {
+                        circularBadge("mouse", highlighted: true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Right-Click")
+                                .font(PixelTypography.titleMedium)
+                                .foregroundStyle(palette.onSurface)
+                            Text(pcModeRightClickSubtitle)
+                                .font(PixelTypography.bodyMedium)
+                                .foregroundStyle(palette.onSurfaceVariant)
+                        }
+                        Spacer()
+                        PixelSegmentedButtons(
+                            PcModeRightClick.allCases.map { PixelSegment($0, $0.title) },
+                            selection: Binding(
+                                get: { env.pcMode.settings.rightClick },
+                                set: { env.pcMode.settings.rightClick = $0 }
+                            ),
+                            fillWidth: false,
+                            height: 34,
+                            trackColor: palette.surfaceContainerLow
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private var pcModeRightClickSubtitle: String {
+        switch env.pcMode.settings.rightClick {
+        case .contextMenu:
+            return "Opens app context menus (Brave, Firefox). Shift-click for Back. Applies from the next PC Mode start."
+        case .back:
+            return "Right-click is Android Back, middle-click Home. Shift-click for context menus. Applies from the next PC Mode start."
+        }
+    }
+
+    @ViewBuilder
+    private func preferenceRow(_ title: String, subtitle: String, icon: String, position: PixelSegmentPosition, isOn: Binding<Bool>) -> some View {
+        PixelGroupRow(position: position) {
+            HStack(spacing: 14) {
+                circularBadge(icon, highlighted: isOn.wrappedValue)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(PixelTypography.titleMedium)
+                        .foregroundStyle(palette.onSurface)
+                    Text(subtitle)
+                        .font(PixelTypography.bodyMedium)
+                        .foregroundStyle(palette.onSurfaceVariant)
+                }
+                Spacer()
+                PixelSwitch(isOn: isOn)
+            }
+        }
+    }
+
+    // MARK: - Local Tools
+
+    @ViewBuilder
+    private var toolsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("LOCAL TOOLS")
+                .font(PixelTypography.labelSmall)
+                .foregroundStyle(palette.onSurfaceVariant)
+
+            PixelSegmentedGroup {
+                toolRow("scrcpy", path: env.scrcpy.scrcpyPath, missingLabel: "Not found (brew install scrcpy)", icon: "screen_share", position: .first)
+                toolRow("adb", path: env.scrcpy.adbPath, missingLabel: "Not found", icon: "usb", position: .last)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func toolRow(_ name: String, path: String?, missingLabel: String, icon: String, position: PixelSegmentPosition) -> some View {
+        PixelGroupRow(position: position) {
+            HStack(spacing: 14) {
+                circularBadge(icon, highlighted: path != nil)
+                Text(name)
+                    .font(PixelTypography.titleMedium)
+                    .foregroundStyle(palette.onSurface)
+                Spacer()
+                HStack(spacing: 6) {
+                    PixelIcon(path != nil ? "check_circle" : "warning", size: 15, isFilled: true)
+                        .foregroundStyle(path != nil ? palette.primaryContainer : palette.error)
+                    Text(path ?? missingLabel)
+                        .font(PixelTypography.labelMedium)
+                        .foregroundStyle(path != nil ? palette.onSurfaceVariant : palette.error)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+        }
+    }
+
+    // MARK: - About Conduit
+
+    @ViewBuilder
+    private var aboutCard: some View {
+        PixelCard(radius: 28, padding: 22, surfaceColor: palette.surfaceContainerHigh) {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 14) {
+                    ZStack {
+                        Circle()
+                            .fill(palette.primaryContainer)
+                            .frame(width: 48, height: 48)
+                        PixelIcon("smartphone", size: 24, isFilled: true)
+                            .foregroundStyle(palette.onPrimaryContainer)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("About Conduit")
+                            .font(PixelTypography.titleLarge)
+                            .foregroundStyle(palette.onSurface)
+                        Text("100% local continuity suite · Zero accounts · Zero telemetry")
+                            .font(PixelTypography.bodyMedium)
+                            .foregroundStyle(palette.onSurfaceVariant)
+                    }
+
+                    Spacer()
+
+                    HStack(spacing: 6) {
+                        PixelIcon("lock", size: 15, isFilled: true)
+                            .foregroundStyle(palette.primary)
+                        Text("Local Only")
+                            .font(PixelTypography.labelSmall)
+                            .foregroundStyle(palette.onSurface)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(palette.surfaceContainerLow, in: Capsule())
+                }
+
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 12)], spacing: 12) {
+                    aboutCell(label: "APPLICATION", value: "Conduit v2")
+                    aboutCell(label: "VERSION", value: appVersion)
+                    aboutCell(label: "TRANSPORT", value: "USB loopback · encrypted LAN (v3 PFS)")
+                    aboutCell(label: "CONNECTED PEER", value: env.tunnel.peerDescription ?? "Not connected")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func aboutCell(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(PixelTypography.labelSmall)
+                .foregroundStyle(palette.onSurfaceVariant)
+            Text(value)
+                .font(PixelTypography.titleMedium)
+                .foregroundStyle(palette.onSurface)
+                .lineLimit(1)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.surfaceContainerLow, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    @ViewBuilder
+    private func circularBadge(_ icon: String, highlighted: Bool) -> some View {
+        ZStack {
+            Circle()
+                .fill(palette.surfaceContainerLow)
+                .frame(width: 40, height: 40)
+            PixelIcon(icon, size: 19, isFilled: highlighted)
+                .foregroundStyle(highlighted ? palette.primary : palette.onSurfaceVariant)
+        }
+    }
+}

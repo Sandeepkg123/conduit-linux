@@ -1,0 +1,260 @@
+# Continuous delivery: every push to main builds the Android companion and the macOS app and
+# publishes both on a new GitHub Release, tagged with the date: v2026.12.08 for the first release
+# of a day (UTC), then v2026.12.08.2, v2026.12.08.3, ... The workflow creates the tag itself.
+#
+#   - Pushes that only touch docs or Markdown don't release. Neither does a head commit whose
+#     subject line (first line) contains "[skip release]".
+#   - A commit that already carries a v* tag is built again but not released twice.
+#   - Run it by hand (workflow_dispatch): on main it releases like a push; on any other branch it
+#     only builds the artifacts (kept 14 days on the run page).
+#
+# What these builds are, honestly:
+#   - Android: the `optimized` build type (R8, release code) signed with the runner's throwaway
+#     debug key. It will not install over a build signed with your own debug key (uninstall first,
+#     which drops pairing), and two releases may not install over each other.
+#   - macOS: universal Release build, signed ad hoc with Info.plist bound (as scripts/run-macos.sh
+#     does without a certificate). Not notarized: Gatekeeper blocks the first open (macOS 13-14:
+#     Control-click > Open; macOS 15 and later: try to open it once, then System Settings >
+#     Privacy & Security > Open Anyway), and an ad-hoc identity may make macOS ask for Local
+#     Network and Keychain access again. The patched scrcpy helper is not bundled; mirroring falls
+#     back to Homebrew scrcpy.
+#
+# Supply chain: every action is pinned to a full commit SHA (tag in the trailing comment), no
+# build cache is restored into a release job, only the publish job can write to the repository,
+# and it releases only commits on main.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - ".kiro/**"
+      - "**/*.md"
+      - "LICENSE"
+  workflow_dispatch:
+
+# One release run at a time, so two pushes in a row can't claim the same date tag.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Picks the date tag and the version numbers every build job stamps into its artifact.
+  version:
+    name: Release version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      name: ${{ steps.v.outputs.name }}
+      code: ${{ steps.v.outputs.code }}
+      publish: ${{ steps.v.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - id: v
+        name: Date tag
+        env:
+          HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          base="$(date -u +%Y.%m.%d)"
+          n=1
+          if git rev-parse -q --verify "refs/tags/v$base" >/dev/null; then
+            n=2
+            while git rev-parse -q --verify "refs/tags/v$base.$n" >/dev/null; do n=$((n + 1)); done
+          fi
+          if [ "$n" -gt 99 ]; then echo "::error::more than 99 releases on $base"; exit 1; fi
+          name="$base"; [ "$n" -gt 1 ] && name="$base.$n"
+          code="$(date -u +%Y%m%d)$(printf '%02d' "$n")"   # Android versionCode / CFBundleVersion
+
+          publish=true
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then publish=false; fi
+          if git merge-base --is-ancestor HEAD origin/main; then :; else publish=false; fi
+          if [ -n "$(git tag --points-at HEAD --list 'v*')" ]; then
+            echo "::notice::HEAD already has a release tag; building without releasing"
+            publish=false
+          fi
+          # Only the subject line opts out, so a message that merely mentions the marker still releases.
+          subject="${HEAD_MESSAGE%%$'\n'*}"
+          case "$subject" in *"[skip release]"*) publish=false ;; esac
+
+          {
+            echo "tag=v$name"
+            echo "name=$name"
+            echo "code=$code"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release v$name (code $code), publish=$publish"
+
+  android:
+    name: Android APK
+    needs: [version]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          # Release artifacts are built from a clean Gradle home, never a restored cache.
+          cache-disabled: true
+
+      - name: Tests + optimized APK
+        working-directory: android
+        env:
+          VERSION_NAME: ${{ needs.version.outputs.name }}
+          VERSION_CODE: ${{ needs.version.outputs.code }}
+        run: |
+          ./gradlew --no-daemon \
+            -PconduitVersionName="$VERSION_NAME" -PconduitVersionCode="$VERSION_CODE" \
+            :app:testDebugUnitTest :app:assembleOptimized
+
+      - name: Stage APK
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/optimized/app-optimized.apk "dist/Conduit-Companion-$TAG.apk"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-apk
+          path: dist/*.apk
+          retention-days: 14
+
+  macos:
+    name: macOS app
+    needs: [version]
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
+        with:
+          xcode-version: latest-stable
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Tools
+        run: brew install xcodegen
+
+      - name: Rust workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Rust FFI (universal, release)
+        run: bash scripts/build-rust-ffi.sh
+
+      - name: Swift tests
+        run: swift test --package-path macos
+
+      - name: Stamp the release version
+        env:
+          VERSION_NAME: ${{ needs.version.outputs.name }}
+          VERSION_CODE: ${{ needs.version.outputs.code }}
+        run: |
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION_NAME" macos/Conduit/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION_CODE" macos/Conduit/Info.plist
+
+      - name: Xcode build (Release, unsigned)
+        run: |
+          (cd macos && xcodegen generate --quiet)
+          set -o pipefail
+          xcodebuild -project macos/Conduit.xcodeproj -scheme Conduit -configuration Release \
+            -derivedDataPath macos/.build ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
+            build CODE_SIGNING_ALLOWED=NO | tail -20
+
+      - name: Sign ad hoc with Info.plist bound
+        run: |
+          APP=macos/.build/Build/Products/Release/Conduit.app
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")"
+          codesign --force --deep --timestamp=none --sign - --identifier "$BUNDLE_ID" "$APP"
+          SIG="$(codesign -dvvv "$APP" 2>&1)"
+          if grep -q "Info.plist=not bound" <<<"$SIG"; then echo "Info.plist not bound" >&2; exit 1; fi
+          grep -qx "Identifier=$BUNDLE_ID" <<<"$SIG"
+          codesign --verify --strict --deep "$APP"
+          lipo -info "$APP/Contents/MacOS/Conduit"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$APP/Contents/Info.plist"
+
+      - name: Build DMG
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          mkdir -p dist dmg-root
+          ditto macos/.build/Build/Products/Release/Conduit.app dmg-root/Conduit.app
+          ln -s /Applications dmg-root/Applications
+          DMG="dist/Conduit-macOS-$TAG.dmg"
+          hdiutil create -volname "Conduit" -srcfolder dmg-root -fs HFS+ -format UDZO -ov "$DMG"
+          hdiutil verify "$DMG"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-app
+          path: dist/*.dmg
+          retention-days: 14
+
+  publish:
+    name: GitHub Release
+    if: needs.version.outputs.publish == 'true'
+    needs: [version, android, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          cat > notes.md <<'EOF'
+          Built by GitHub Actions from the latest push to main.
+
+          - **Conduit-Companion-*.apk**: Android 10+ companion (`optimized` build, R8). Signed with the CI
+            runner's throwaway debug key, so it won't install over a locally built Conduit; uninstall the
+            old one first (this drops pairing). Install with `adb -s <serial> install -r <apk>`.
+          - **Conduit-macOS-*.dmg**: universal macOS 13+ menu-bar app; drag Conduit to Applications. Signed ad hoc, not notarized.
+            First launch: on macOS 13-14 Control-click Conduit and choose Open; on macOS 15 and later open it once,
+            then go to System Settings > Privacy & Security and click Open Anyway. macOS may ask again for
+            Local Network and Keychain access.
+            Phone mirroring uses Homebrew `scrcpy` (the patched helper isn't bundled).
+          - **SHA256SUMS.txt**: checksums.
+          EOF
+          # Creates the tag on this exact commit. A tag made with GITHUB_TOKEN starts no other workflow.
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Conduit $TAG" --notes-file notes.md --generate-notes --latest

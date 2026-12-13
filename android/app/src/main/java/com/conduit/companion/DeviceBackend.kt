@@ -1,0 +1,65 @@
+package com.conduit.companion
+
+import com.conduit.companion.ui.MacThemeStore
+
+/** What the phone side can do for clipboard, telemetry, media / call control and ringing. Failures throw [DeviceException]. */
+interface DeviceBackend {
+    fun setClipText(text: String)
+    fun getClipText(): String
+    fun setClipImage(mime: String, bytes: ByteArray)
+    fun getClipImage(): ClipImage
+    fun telemetry(includeArtwork: Boolean): TelemetrySnapshot
+    fun mediaControl(action: Int)
+    fun callControl(action: Int)
+
+    /** Returns the effective duration after clamping to `1_000..=30_000` ms. */
+    fun ringStart(durationMs: Long): Long
+    fun ringStop()
+
+    /** Material You palette; [PhoneTheme.UNAVAILABLE] below Android 12 or without a theme source. */
+    fun theme(): PhoneTheme = PhoneTheme.UNAVAILABLE
+
+    /** The Mac's palette, so the companion UI can match it. */
+    fun setMacTheme(theme: MacTheme) = Unit
+
+    /** No device features wired (tests, or before the service created them). */
+    object Unavailable : DeviceBackend {
+        private fun unavailable(): Nothing = throw DeviceException(Rpc.STATUS_UNAVAILABLE, "unavailable")
+        override fun setClipText(text: String) = unavailable()
+        override fun getClipText(): String = unavailable()
+        override fun setClipImage(mime: String, bytes: ByteArray) = unavailable()
+        override fun getClipImage(): ClipImage = unavailable()
+        override fun telemetry(includeArtwork: Boolean): TelemetrySnapshot = unavailable()
+        override fun mediaControl(action: Int) = unavailable()
+        override fun callControl(action: Int) = unavailable()
+        override fun ringStart(durationMs: Long): Long = unavailable()
+        override fun ringStop() = unavailable()
+    }
+}
+
+class DefaultDeviceBackend(
+    private val clipboard: ClipboardBridge,
+    private val telemetry: TelemetryBridge,
+) : DeviceBackend {
+    override fun setClipText(text: String) = clipboard.setText(text)
+    override fun getClipText() = clipboard.getText()
+    override fun setClipImage(mime: String, bytes: ByteArray) = clipboard.setImage(mime, bytes)
+    override fun getClipImage() = clipboard.getImage()
+    override fun telemetry(includeArtwork: Boolean) = telemetry.snapshot(includeArtwork)
+    override fun mediaControl(action: Int) = telemetry.media.control(action)
+
+    override fun callControl(action: Int) = when (action) {
+        DeviceCodec.CALL_ANSWER -> telemetry.call.answer()
+        DeviceCodec.CALL_END -> telemetry.call.end()
+        else -> throw ProtocolException("unknown call action")
+    }
+
+    override fun ringStart(durationMs: Long) = telemetry.ring.start(durationMs)
+    override fun ringStop() {
+        telemetry.ring.stop()
+    }
+
+    override fun theme() = telemetry.theme.current()
+
+    override fun setMacTheme(theme: MacTheme) = MacThemeStore.update(theme)
+}

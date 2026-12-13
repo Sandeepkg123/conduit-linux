@@ -1,0 +1,25 @@
+/target
+.DS_Store
+macos/Libs/
+macos/ConduitFFI/
+macos/Conduit/Generated/
+macos/build/
+macos/DerivedData/
+macos/.build/
+android/.gradle/
+android/.kotlin/
+android/build/
+# Gradle output of every module (app, hidden-stubs): always rebuilt from source.
+android/*/build/
+android/local.properties
+*.iml
+# Local agent task notes and review drafts; not part of the product.
+.agents/
+# Personal hardware, device serials and network notes for Claude Code (see CLAUDE.md).
+CLAUDE.local.md
+# Device probe output (serials, addresses, dumpsys logs): stays on the machine that ran it.
+scripts/probes/results/
+
+# Python bytecode from scripts/tests
+__pycache__/
+*.pyc
