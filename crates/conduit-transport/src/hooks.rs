@@ -53,8 +53,9 @@ pub fn parse_companion_state(output: &str) -> CompanionState {
 }
 
 /// Serials of USB-attached Android devices from `adb devices -l`. Entries without `model:`
-/// (Linux boards such as an Arduino UNO Q that also speak adb), ADB-over-TCP serials and
-/// devices that are offline / unauthorized are skipped.
+/// (Linux boards such as an Arduino UNO Q that also speak adb), entries without `usb:` (an
+/// emulator such as `emulator-5554`), ADB-over-TCP serials and devices that are offline /
+/// unauthorized are skipped.
 pub fn android_usb_serials(devices_l_output: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in devices_l_output.lines() {
@@ -67,7 +68,12 @@ pub fn android_usb_serials(devices_l_output: &str) -> Vec<String> {
         if state != "device" || !valid_usb_serial(serial) {
             continue;
         }
-        if fields.any(|f| f.starts_with("model:")) {
+        let (mut usb, mut model) = (false, false);
+        for f in fields {
+            usb |= f.starts_with("usb:");
+            model |= f.starts_with("model:");
+        }
+        if usb && model {
             out.push(serial.to_owned());
         }
     }
@@ -337,7 +343,9 @@ mod tests {
             192.168.1.5:5555       device product:x model:Pixel transport_id:9\n\
             adb-ABC._adb-tls-connect._tcp device product:x model:Pixel transport_id:10\n\
             R5CT1234               unauthorized usb:1-1 transport_id:11\n\
-            emulator-5554          offline\n";
+            emulator-5554          offline\n\
+            emulator-5556          device product:sdk_gphone64_x86_64 model:sdk_gphone64_x86_64 device:emu64xa transport_id:12\n";
+        // The running emulator has a model but no usb: field, so it is never the USB phone.
         assert_eq!(android_usb_serials(out), vec!["TESTSERIAL00001".to_owned()]);
         assert!(android_usb_serials("List of devices attached\n\n").is_empty());
         assert!(android_usb_serials("* daemon started successfully\nbad;serial device model:x\n").is_empty());
