@@ -289,8 +289,12 @@ granting permissions, watching the phone); I run everything on the computer.
    interfaces, discovery and gateways; the clipboard module with Phase 4 item 2; `linux_x11`,
    `winmgmt` and `hotkeys` with app windows, PC Mode and shortcuts. Upstream's `window.rs` (Flutter
    window styling) is not needed.
-5. **`crates/conduit-desktop` skeleton:** copy (not move; `macos/` stays intact until Phase 5) the Swift
-   test fixtures (`Tests/ConduitHelpersTests/Fixtures`) in; port `AdbDeviceList`, `LanEndpointHelpers`, `PairingSecretPayload` first.
+5. **`crates/conduit-desktop`:** created together with its first ported module in Phase 4, not as an
+   empty skeleton. The three helpers first planned here are already covered: `AdbDeviceList` by
+   `conduit-host::adb`, `LanEndpointHelpers` by `conduit-host::lan`/`discovery`, and
+   `PairingSecretPayload` (the Keychain format) by `conduit-host::creds` (CNDW v2; the last Wi-Fi host
+   is kept out of the secret, as the Mac app's audit F-02 requires). The Swift test fixtures are copied
+   (not moved; `macos/` stays intact until Phase 5) with the module that uses them.
 6. **`linux/` skeleton:** AdwApplication, runtime bridge, settings, single instance, Secret Service,
    adb/serial detection.
 7. **Companion on your phone** (prebuilt APK from upstream Releases or our CI build), then **code pairing
@@ -402,4 +406,6 @@ Defaults:
 | 2026-12-14 | Flaky `AdbBridgeSessionTest` fixed (test race, reproduced on Temurin 17: 1102/3000 vs 0/3000) | done; Android job green on 4 consecutive CI runs |
 | 2026-12-14 | Linux CI jobs (Ubuntu 24.04 x86_64 + arm64) | done; green |
 | 2026-12-14 | Core on Linux: 423 workspace + 6 `rtt_probe` + 18 script tests (Fedora 45, Rust 1.100.1) | done; no code changes needed |
-| 2026-12-14 | `crates/conduit-host` stage 1 (adb, creds, settings, host, lan, discovery, gateway, wallpaper) | done; 30 unit tests; live check `examples/host_check.rs` on KDE: Secret Service round trip via ksecretd, Wi-Fi interface and gateway found, mDNS browse alongside avahi-daemon |
+| 2026-12-14 | `crates/conduit-host` stage 1 (adb, creds, settings, host, lan, discovery, gateway, wallpaper) | done; 31 unit tests; live check `examples/host_check.rs` on KDE: Secret Service round trip via ksecretd, Wi-Fi interface and gateway found, mDNS browse alongside avahi-daemon |
+| 2026-12-14 | Transport USB filter requires `usb:` (emulators excluded) | done; red/green unit test |
+| 2026-12-14 | Pairing payload CNDW v2 without the last Wi-Fi host (Mac audit F-02) | done; v1 still read |
