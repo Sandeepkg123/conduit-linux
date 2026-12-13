@@ -5,9 +5,14 @@
 //! Every call talks D-Bus synchronously, so it must run off the UI thread
 //! (`tokio::task::spawn_blocking` or a worker thread).
 //!
-//! Payload (little-endian): magic `CNDW`, version `1`, then `u16 len + bytes` for: session key
-//! (>= 16 bytes), peer id (UTF-8, non-empty), device name, last LAN host, USB serial. Empty means
-//! none. The buffer is zeroized after use.
+//! Payload (little-endian): magic `CNDW`, version `2`, then `u16 len + bytes` for: session key
+//! (>= 16 bytes), peer id (UTF-8, non-empty), device name, USB serial. Empty means none. The
+//! buffer is zeroized after use.
+//!
+//! The last Wi-Fi host is not in the secret (the Mac app's audit finding F-02): it changes with
+//! every route change, and rewriting the item that holds the session key that often is needless
+//! risk. It lives in the settings file. Version 1 (upstream's Linux port, with a host field after
+//! the device name) is still read; its host is ignored.
 
 use zeroize::{Zeroize, Zeroizing};
 
@@ -17,7 +22,9 @@ pub const ACCOUNT: &str = "paired-device";
 /// Label shown by Seahorse / KWallet Manager.
 const LABEL: &str = "Conduit: paired phone";
 const MAGIC: &[u8; 4] = b"CNDW";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
+/// Upstream's format: an extra last-LAN-host field before the USB serial.
+const VERSION_V1: u8 = 1;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum CredError {
@@ -38,7 +45,6 @@ pub struct Credentials {
     pub session_key: Zeroizing<Vec<u8>>,
     pub peer_id: String,
     pub device_name: String,
-    pub last_lan_host: Option<String>,
     /// adb serial of the phone, learnt when pairing over USB; pins every adb call to it.
     pub usb_serial: Option<String>,
 }
@@ -48,7 +54,6 @@ impl std::fmt::Debug for Credentials {
         f.debug_struct("Credentials")
             .field("peer_id", &short_peer(&self.peer_id))
             .field("device_name", &self.device_name)
-            .field("has_lan_host", &self.last_lan_host.is_some())
             .field("has_usb_serial", &self.usb_serial.is_some())
             .finish_non_exhaustive()
     }
@@ -117,24 +122,23 @@ impl Credentials {
         put(&mut out, &self.session_key)?;
         put(&mut out, self.peer_id.as_bytes())?;
         put(&mut out, self.device_name.as_bytes())?;
-        put(&mut out, self.last_lan_host.as_deref().unwrap_or("").as_bytes())?;
         put(&mut out, self.usb_serial.as_deref().unwrap_or("").as_bytes())?;
         Ok(out)
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, CredError> {
-        if buf.len() < 5 || &buf[..4] != MAGIC || buf[4] != VERSION {
+        if buf.len() < 5 || &buf[..4] != MAGIC || !matches!(buf[4], VERSION | VERSION_V1) {
             return Err(CredError::Corrupt);
         }
+        let v1 = buf[4] == VERSION_V1;
         let mut rest = &buf[5..];
         let key = Zeroizing::new(take(&mut rest)?.to_vec());
-        let creds = Self {
-            session_key: key,
-            peer_id: text(take(&mut rest)?)?,
-            device_name: text(take(&mut rest)?)?,
-            last_lan_host: opt(text(take(&mut rest)?)?),
-            usb_serial: opt(text(take(&mut rest)?)?),
-        };
+        let peer_id = text(take(&mut rest)?)?;
+        let device_name = text(take(&mut rest)?)?;
+        if v1 {
+            text(take(&mut rest)?)?; // last LAN host: no longer kept in the secret
+        }
+        let creds = Self { session_key: key, peer_id, device_name, usb_serial: opt(text(take(&mut rest)?)?) };
         if !rest.is_empty() {
             return Err(CredError::Corrupt);
         }
@@ -217,7 +221,6 @@ mod tests {
             session_key: Zeroizing::new((0u8..32).collect()),
             peer_id: "5eed5eed0123456789abcdef".into(),
             device_name: "V2503".into(),
-            last_lan_host: Some("192.168.1.20".into()),
             usb_serial: Some("PHONESERIAL0002".into()),
         }
     }
@@ -227,7 +230,6 @@ mod tests {
         let c = sample();
         assert_eq!(Credentials::decode(&c.encode().expect("enc")).expect("dec"), c);
         let mut bare = sample();
-        bare.last_lan_host = None;
         bare.usb_serial = None;
         assert_eq!(Credentials::decode(&bare.encode().expect("enc")).expect("dec"), bare);
     }
@@ -243,7 +245,7 @@ mod tests {
         magic[0] = b'X';
         assert_eq!(Credentials::decode(&magic), Err(CredError::Corrupt));
         let mut version = good;
-        version[4] = 2;
+        version[4] = 3;
         assert_eq!(Credentials::decode(&version), Err(CredError::Corrupt));
         let mut short = sample();
         short.session_key = Zeroizing::new(vec![1; 8]);
@@ -257,8 +259,34 @@ mod tests {
     fn debug_hides_the_key() {
         let d = format!("{:?}", sample());
         assert!(!d.contains("session_key"));
-        assert!(!d.contains("192.168.1.20"));
         assert!(d.contains("5eed5eed…cdef"));
+    }
+
+    /// Upstream's v1 payload: key, peer id, device name, last LAN host, USB serial.
+    fn v1_payload(host: &str, serial: &str) -> Vec<u8> {
+        let mut out = b"CNDW\x01".to_vec();
+        for field in [
+            &(0u8..32).collect::<Vec<u8>>()[..],
+            b"5eed5eed0123456789abcdef",
+            b"V2503",
+            host.as_bytes(),
+            serial.as_bytes(),
+        ] {
+            out.extend_from_slice(&u16::try_from(field.len()).unwrap_or(0).to_le_bytes());
+            out.extend_from_slice(field);
+        }
+        out
+    }
+
+    #[test]
+    fn reads_upstream_v1_and_drops_its_host() {
+        let c = Credentials::decode(&v1_payload("192.168.1.20", "PHONESERIAL0002")).expect("v1");
+        assert_eq!(c, sample());
+        // Re-encoding writes v2, without any host.
+        let again = c.encode().expect("enc");
+        assert_eq!(again[4], 2);
+        assert!(!again.windows(12).any(|w| w == b"192.168.1.20"));
+        assert_eq!(Credentials::decode(&v1_payload("", "")).expect("v1").usb_serial, None);
     }
 
     #[test]

@@ -22,7 +22,6 @@ mod check {
             session_key: Zeroizing::new(vec![0x5a; 32]),
             peer_id: "selftest0000000000000000".into(),
             device_name: "Conduit self-test".into(),
-            last_lan_host: None,
             usb_serial: None,
         }
     }
