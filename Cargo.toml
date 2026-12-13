@@ -6,6 +6,7 @@ members = [
     "crates/conduit-vfs",
     "crates/conduit-webdav",
     "crates/conduit-ffi",
+    "crates/conduit-host",
 ]
 
 [workspace.package]

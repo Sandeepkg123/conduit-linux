@@ -1,0 +1,21 @@
+[package]
+name = "conduit-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Linux host services for the Conduit desktop app: adb and phone detection, pairing credentials in the Secret Service, Wi-Fi discovery, network interfaces, settings."
+publish = false
+
+# Linux only. On other targets the crate is empty (`#![cfg(target_os = "linux")]` in lib.rs), so the
+# workspace still builds on the macOS CI job until the macOS app is removed.
+[target.'cfg(target_os = "linux")'.dependencies]
+conduit-protocol.workspace = true
+if-addrs = "0.13"
+# Secret Service only (GNOME Keyring, KWallet, KeePassXC) over libdbus, with an encrypted session.
+# No other keyring backend is enabled, and creds.rs builds Secret Service entries explicitly, so a
+# missing Secret Service is an error, never a silent in-memory or plaintext store.
+keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
+thiserror.workspace = true
+tokio = { workspace = true }
+zeroize = "1"

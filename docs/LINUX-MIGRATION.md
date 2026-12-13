@@ -120,8 +120,11 @@ covered by the existing codec tests.
 
 These are the ones relevant to Linux:
 
-- `resolve_phone_serial` can return a single `model:` candidate without the `pm path` check (`hooks.rs`
-  ~97, shared Rust). It is fixed as part of the adb work.
+- ~~`resolve_phone_serial` can return a single `model:` candidate without the `pm path` check~~: already
+  fixed on `main` (it checks `pm path` even for one candidate; HANDOFF 7.1 is stale here).
+- `android_usb_serials` (`conduit-transport/src/hooks.rs`) requires `model:` but not `usb:`, so an
+  emulator serial (`emulator-5554`) can pass when the companion is installed on it. Fixed in Phase 3 as
+  its own commit (require `usb:`, as `conduit-host::adb` does).
 - Notifications: earlier `MessagingStyle` messages don't arrive (B-2), no rebind after
   `onListenerDisconnected`, and `Notification.when` is unused (A-5). These are Android-side and are not
   regressions. They are logged, not fixed in this migration unless found blocking.
@@ -183,7 +186,7 @@ Plasma 6 (Kubuntu, and Fedora 45 on this machine). Version numbers marked (v) ge
 ```
 crates/
   conduit-protocol   unchanged
-  conduit-transport  unchanged (+ resolve_phone_serial fix)
+  conduit-transport  unchanged (+ USB serial filter requires `usb:`)
   conduit-vfs        unchanged
   conduit-webdav     unchanged (+ Linux junk-file names; WebDAVFS quirk removed in Phase 5)
   conduit-client     = conduit-ffi without UniFFI (Phase 5)
@@ -281,7 +284,11 @@ granting permissions, watching the phone); I run everything on the computer.
    headers; an Ubuntu 24.04 container (podman/distrobox) to build against GTK 4.14 / libadwaita 1.5.
 3. **Core green on Linux:** `cargo test --workspace` plus `rtt_probe` tests, here and in CI.
 4. **`crates/conduit-host`:** import the Linux modules from upstream, adapted to current `main`, with tests.
-   The commit message names the source (upstream branch `linux`, commit `1b28c33`).
+   The commit message and `lib.rs` name the source (upstream branch `linux`, commit `1b28c33`). Imported
+   in stages, each with the feature that exercises it: first adb, credentials, settings, host name,
+   interfaces, discovery and gateways; the clipboard module with Phase 4 item 2; `linux_x11`,
+   `winmgmt` and `hotkeys` with app windows, PC Mode and shortcuts. Upstream's `window.rs` (Flutter
+   window styling) is not needed.
 5. **`crates/conduit-desktop` skeleton:** copy (not move; `macos/` stays intact until Phase 5) the Swift
    test fixtures (`Tests/ConduitHelpersTests/Fixtures`) in; port `AdbDeviceList`, `LanEndpointHelpers`, `PairingSecretPayload` first.
 6. **`linux/` skeleton:** AdwApplication, runtime bridge, settings, single instance, Secret Service,
@@ -392,3 +399,7 @@ Defaults:
 | Date | Step | State |
 |---|---|---|
 | 2026-12-14 | Plan approved, Release workflow disabled | done |
+| 2026-12-14 | Flaky `AdbBridgeSessionTest` fixed (test race, reproduced on Temurin 17: 1102/3000 vs 0/3000) | done; Android job green on 4 consecutive CI runs |
+| 2026-12-14 | Linux CI jobs (Ubuntu 24.04 x86_64 + arm64) | done; green |
+| 2026-12-14 | Core on Linux: 423 workspace + 6 `rtt_probe` + 18 script tests (Fedora 45, Rust 1.100.1) | done; no code changes needed |
+| 2026-12-14 | `crates/conduit-host` stage 1 (adb, creds, settings, host, lan, discovery, gateway, wallpaper) | done; 30 unit tests; live check `examples/host_check.rs` on KDE: Secret Service round trip via ksecretd, Wi-Fi interface and gateway found, mDNS browse alongside avahi-daemon |

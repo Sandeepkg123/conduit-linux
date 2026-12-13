@@ -1,0 +1,4 @@
+# Used for the crates added by the Linux port (checked in CI). The older crates are hand-formatted
+# and are not reformatted wholesale.
+max_width = 120
+use_small_heuristics = "Max"
