@@ -34,6 +34,7 @@ class AdbBridgeSessionTest {
     private lateinit var macAead: AeadSession
     private lateinit var session: AdbBridgeSession
     private lateinit var adbd: ServerSocket
+    private lateinit var adbdAcceptor: Thread
     private lateinit var sessionThread: Thread
 
     @Volatile
@@ -52,7 +53,7 @@ class AdbBridgeSessionTest {
     @Before
     fun setUp() {
         adbd = ServerSocket(0, 8, lo)
-        Thread {
+        adbdAcceptor = Thread {
             while (!adbd.isClosed) {
                 val s = try {
                     adbd.accept()
@@ -208,8 +209,12 @@ class AdbBridgeSessionTest {
 
     @Test
     fun `an unreachable adbd closes the stream with ConnectFailed`() {
-        // Nothing listens any more, so the loopback connect is refused.
+        // Nothing listens any more, so the loopback connect is refused. Wait for the accept
+        // thread to leave accept() first: until it does, the JDK keeps the listening socket open
+        // on Linux, and a dial in that window is still accepted (the stream then never closes).
         adbd.close()
+        adbdAcceptor.join(5_000)
+        assertFalse("the fake adbd must have stopped accepting", adbdAcceptor.isAlive)
         send(1, StreamMessage.Open)
         assertEquals(StreamCloseReason.ConnectFailed, expectClose(1))
     }
